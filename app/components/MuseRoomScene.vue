@@ -469,7 +469,6 @@ const TIME_PRESETS: Record<TimeOfDay, {
   envInt: number
   windowGlow: string
   windowGlowInt: number
-  beamOpacity: number
   lampAutoOn: boolean
   sunOrbColor: string
   sunOrbY: number
@@ -490,7 +489,6 @@ const TIME_PRESETS: Record<TimeOfDay, {
     envInt: 0.72,
     windowGlow: '#fff1d9',
     windowGlowInt: 1.4,
-    beamOpacity: 0.14,
     lampAutoOn: false,
     sunOrbColor: '#fff2cc',
     sunOrbY: 1.75,
@@ -511,7 +509,6 @@ const TIME_PRESETS: Record<TimeOfDay, {
     envInt: 0.78,
     windowGlow: '#eef7ff',
     windowGlowInt: 1.2,
-    beamOpacity: 0.11,
     lampAutoOn: false,
     sunOrbColor: '#fff8df',
     sunOrbY: 2.2,
@@ -532,7 +529,6 @@ const TIME_PRESETS: Record<TimeOfDay, {
     envInt: 0.42,
     windowGlow: '#ff9c6e',
     windowGlowInt: 1.5,
-    beamOpacity: 0.17,
     lampAutoOn: true,
     sunOrbColor: '#ffbc7d',
     sunOrbY: 1.15,
@@ -553,7 +549,6 @@ const TIME_PRESETS: Record<TimeOfDay, {
     envInt: 0.22,
     windowGlow: '#6f93e6',
     windowGlowInt: 0.85,
-    beamOpacity: 0.06,
     lampAutoOn: true,
     sunOrbColor: '#f5f0d8',
     sunOrbY: 1.95,
@@ -579,7 +574,6 @@ let floorLampLight: THREE.PointLight | null = null
 let skyMesh: THREE.Mesh | null = null
 let sunOrbMesh: THREE.Mesh | null = null
 let starsGroup: THREE.Group | null = null
-let sunbeamMesh: THREE.Mesh | null = null
 let windowGlassMat: THREE.MeshPhysicalMaterial | null = null
 let lampShadeMats: THREE.MeshStandardMaterial[] = []
 
@@ -953,22 +947,6 @@ function buildRoomArchitecture(targetScene: THREE.Scene) {
   starsGroup.visible = TIME_PRESETS[props.timeOfDay].showStars
   roomGroup.add(starsGroup)
 
-  // Soft sunlit volumetric shaft slanting into the room
-  const beamGeo = new THREE.ConeGeometry(1.5, 4.0, 4, 1, true)
-  const beamMat = new THREE.MeshBasicMaterial({
-    color: '#fff3d6',
-    transparent: true,
-    opacity: TIME_PRESETS[props.timeOfDay].beamOpacity,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending
-  })
-  sunbeamMesh = new THREE.Mesh(beamGeo, beamMat)
-  sunbeamMesh.position.set(-1.45, 0.85, WIN_Z)
-  sunbeamMesh.rotation.z = 1.02
-  sunbeamMesh.rotation.y = 0.08
-  roomGroup.add(sunbeamMesh)
-
   // Subtle floor target ring for click-to-move feedback
   const ringGeo = new THREE.RingGeometry(0.16, 0.24, 32)
   const ringMat = new THREE.MeshBasicMaterial({
@@ -1024,11 +1002,6 @@ function applyTimeOfDay(presetKey: TimeOfDay) {
   }
   if (starsGroup) {
     starsGroup.visible = cfg.showStars
-  }
-  if (sunbeamMesh) {
-    const mat = sunbeamMesh.material as THREE.MeshBasicMaterial
-    mat.color.set(presetKey === 'night' ? '#95b4ff' : presetKey === 'sunset' ? '#ffb27d' : '#fff4d6')
-    mat.opacity = cfg.beamOpacity
   }
   if (windowGlassMat) {
     windowGlassMat.color.set(presetKey === 'night' ? '#49619c' : presetKey === 'sunset' ? '#ffd0b0' : '#dff2ff')
