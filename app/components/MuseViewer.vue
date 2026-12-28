@@ -30,7 +30,7 @@
           <p class="error-title">模型載入失敗</p>
           <p class="error-detail">{{ errorMessage }}</p>
           <button type="button" class="btn btn-primary" @click="reloadDefault">
-            重新載入預設模型
+            重新載入模型
           </button>
         </div>
       </div>
@@ -51,28 +51,18 @@
         <span class="hud-dot" />
         {{ modelName }}
       </span>
-      <span v-if="stats" class="hud-chip hud-chip-muted">
+      <span v-if="stats" class="hud-chip hud-chip-muted tabular">
         {{ stats.meshes }} Mesh · {{ stats.joints }} Joints · {{ stats.clips }} Clips
+        <template v-if="stats.morphTargetCount > 0"> · {{ stats.morphTargetCount }} Morphs</template>
       </span>
       <span v-if="fps > 0" class="hud-chip hud-chip-muted tabular">
         {{ fps }} FPS
       </span>
     </div>
 
-    <!-- HUD: Top-right quick reset -->
-    <div v-if="!isLoading && !errorMessage" class="hud hud-top-right">
-      <button type="button" class="hud-btn" title="重設視角" @click="resetCamera">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-          <path d="M3 3v5h5" />
-        </svg>
-        重設視角
-      </button>
-    </div>
-
     <!-- HUD: Bottom hint -->
     <div v-if="!isLoading && !errorMessage" class="hud hud-bottom-left">
-      <span class="hud-hint">左鍵拖曳旋轉 · 滾輪縮放 · 右鍵平移 · 可拖入 .glb 檔案預覽</span>
+      <span class="hud-hint">左鍵旋轉 · 滾輪縮放 · 右鍵平移 · 拖入 .glb / .gltf 即可預覽</span>
     </div>
   </div>
 </template>
@@ -83,20 +73,38 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 
-export type BackgroundPreset = 'cream' | 'mist' | 'dark' | 'sky'
-export type LightingPreset = 'studio' | 'daylight' | 'rim'
+export type BackgroundPreset = 'cream' | 'mist' | 'dark' | 'sky' | 'custom'
+export type LightingPreset = 'studio' | 'daylight' | 'rim' | 'neutral'
 export type CameraPreset = 'front' | 'threeQuarter' | 'side' | 'back' | 'closeup'
-export type LoopMode = 'repeat' | 'once' | 'once-idle'
+export type LoopMode = 'repeat' | 'once' | 'pingpong'
+export type ToneMappingMode = 'aces' | 'linear' | 'reinhard' | 'cineon'
 
 export interface ClipInfo {
   name: string
   duration: number
+  trackCount: number
+}
+
+export interface MorphTargetItem {
+  name: string
+  index: number
+  value: number
+}
+
+export interface MorphTargetGroup {
+  meshUuid: string
+  meshName: string
+  targets: MorphTargetItem[]
 }
 
 export interface ModelStats {
   meshes: number
   joints: number
   clips: number
+  morphTargetCount: number
+  materials: number
+  textures: number
+  vertices: number
   triangles: number
 }
 
@@ -111,9 +119,18 @@ const props = withDefaults(defineProps<{
   modelUrl: string
   modelName: string
   backgroundPreset?: BackgroundPreset
+  customBgColor?: string
   lightingPreset?: LightingPreset
+  toneMapping?: ToneMappingMode
+  exposure?: number
+  envIntensity?: number
+  directIntensity?: number
+  ambientIntensity?: number
+  fov?: number
   showGrid?: boolean
+  showAxes?: boolean
   showSkeleton?: boolean
+  showBoundingBox?: boolean
   wireframe?: boolean
   autoRotate?: boolean
   speed?: number
@@ -121,18 +138,28 @@ const props = withDefaults(defineProps<{
   loopMode?: LoopMode
 }>(), {
   backgroundPreset: 'cream',
+  customBgColor: '#f2ece2',
   lightingPreset: 'studio',
+  toneMapping: 'aces',
+  exposure: 1.0,
+  envIntensity: 0.65,
+  directIntensity: 1.0,
+  ambientIntensity: 1.0,
+  fov: 34,
   showGrid: true,
+  showAxes: false,
   showSkeleton: false,
+  showBoundingBox: false,
   wireframe: false,
   autoRotate: false,
   speed: 1,
-  crossfade: 0.28,
+  crossfade: 0.25,
   loopMode: 'repeat'
 })
 
 const emit = defineEmits<{
   'clips-loaded': [clips: ClipInfo[]]
+  'morph-targets-loaded': [groups: MorphTargetGroup[]]
   'stats-loaded': [stats: ModelStats]
   'playback-update': [snapshot: PlaybackSnapshot]
   'clip-changed': [clipName: string | null]
@@ -167,16 +194,18 @@ let rimLight: THREE.DirectionalLight | null = null
 let floorDisc: THREE.Mesh | null = null
 let floorShadow: THREE.Mesh | null = null
 let gridHelper: THREE.GridHelper | null = null
+let axesHelper: THREE.AxesHelper | null = null
 
 let modelRoot: THREE.Group | null = null
 let skeletonHelper: THREE.SkeletonHelper | null = null
+let boxHelper: THREE.BoxHelper | null = null
 let mixer: THREE.AnimationMixer | null = null
-let blinkMixer: THREE.AnimationMixer | null = null
-let blinkOverlayAction: THREE.AnimationAction | null = null
+let overlayMixer: THREE.AnimationMixer | null = null
+let overlayAction: THREE.AnimationAction | null = null
 let clipMap = new Map<string, THREE.AnimationClip>()
+let morphMeshMap = new Map<string, THREE.Mesh>()
 let activeAction: THREE.AnimationAction | null = null
 let activeClipName: string | null = null
-let pendingNextClip: { name: string, loopMode: LoopMode } | null = null
 let isPlaying = true
 let currentLoadToken = 0
 
@@ -187,15 +216,15 @@ let fpsFrameCount = 0
 let fpsLastUpdate = 0
 let lastHudEmit = 0
 
-// Camera framing metrics derived from loaded model
+// Camera framing metrics derived dynamically from loaded model
 let modelHeight = 2.0
 let modelCenterY = 1.0
 let modelDistance = 4.6
 
-const BG_THEMES: Record<BackgroundPreset, { bg: string, floor: string, gridA: string, gridB: string, shadowOpacity: number }> = {
+const BG_THEMES: Record<Exclude<BackgroundPreset, 'custom'>, { bg: string, floor: string, gridA: string, gridB: string, shadowOpacity: number }> = {
   cream: { bg: '#f2ece2', floor: '#ebe2d5', gridA: '#c9bba8', gridB: '#ddd2c3', shadowOpacity: 0.16 },
   mist: { bg: '#e8ebef', floor: '#dde2e8', gridA: '#aeb7c2', gridB: '#cdd4dc', shadowOpacity: 0.18 },
-  dark: { bg: '#202026', floor: '#2a2a33', gridA: '#4b4b5a', gridB: '#363642', shadowOpacity: 0.4 },
+  dark: { bg: '#202026', floor: '#2a2a33', gridA: '#4b4b5a', gridB: '#363642', shadowOpacity: 0.42 },
   sky: { bg: '#e3eff6', floor: '#d6e5ee', gridA: '#9eb8c9', gridB: '#c3d6e2', shadowOpacity: 0.16 }
 }
 
@@ -212,7 +241,6 @@ const LIGHT_PRESETS: Record<LightingPreset, {
   rimColor: string
   rimInt: number
   rimPos: [number, number, number]
-  envInt: number
 }> = {
   studio: {
     hemiSky: '#fffdf8',
@@ -226,8 +254,7 @@ const LIGHT_PRESETS: Record<LightingPreset, {
     fillPos: [-3.8, 2.8, 2.5],
     rimColor: '#ffe9d6',
     rimInt: 0.85,
-    rimPos: [-1.5, 4.0, -4.5],
-    envInt: 0.65
+    rimPos: [-1.5, 4.0, -4.5]
   },
   daylight: {
     hemiSky: '#f0f7ff',
@@ -241,8 +268,7 @@ const LIGHT_PRESETS: Record<LightingPreset, {
     fillPos: [-4.0, 3.2, 2.2],
     rimColor: '#ffffff',
     rimInt: 0.55,
-    rimPos: [0, 3.5, -4.8],
-    envInt: 0.75
+    rimPos: [0, 3.5, -4.8]
   },
   rim: {
     hemiSky: '#b7c7df',
@@ -256,9 +282,29 @@ const LIGHT_PRESETS: Record<LightingPreset, {
     fillPos: [-3.6, 2.4, 1.8],
     rimColor: '#ffd4a8',
     rimInt: 2.1,
-    rimPos: [-1.2, 3.8, -4.2],
-    envInt: 0.45
+    rimPos: [-1.2, 3.8, -4.2]
+  },
+  neutral: {
+    hemiSky: '#ffffff',
+    hemiGround: '#d0d0d0',
+    hemiInt: 1.0,
+    keyColor: '#ffffff',
+    keyInt: 1.8,
+    keyPos: [3.0, 5.0, 4.0],
+    fillColor: '#ffffff',
+    fillInt: 0.8,
+    fillPos: [-3.5, 2.5, 2.0],
+    rimColor: '#ffffff',
+    rimInt: 0.7,
+    rimPos: [0, 3.5, -4.0]
   }
+}
+
+const TONE_MAPPING_MAP: Record<ToneMappingMode, THREE.ToneMapping> = {
+  aces: THREE.ACESFilmicToneMapping,
+  linear: THREE.LinearToneMapping,
+  reinhard: THREE.ReinhardToneMapping,
+  cineon: THREE.CineonToneMapping
 }
 
 function initScene() {
@@ -270,7 +316,7 @@ function initScene() {
 
   scene = new THREE.Scene()
 
-  camera = new THREE.PerspectiveCamera(34, width / height, 0.05, 100)
+  camera = new THREE.PerspectiveCamera(props.fov, width / height, 0.05, 100)
   camera.position.set(1.8, 1.65, 4.3)
 
   renderer = new THREE.WebGLRenderer({
@@ -281,18 +327,18 @@ function initScene() {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
   renderer.setSize(width, height)
   renderer.outputColorSpace = THREE.SRGBColorSpace
-  renderer.toneMapping = THREE.ACESFilmicToneMapping
-  renderer.toneMappingExposure = 1.0
+  renderer.toneMapping = TONE_MAPPING_MAP[props.toneMapping]
+  renderer.toneMappingExposure = props.exposure
   renderer.shadowMap.enabled = true
   renderer.shadowMap.type = THREE.PCFShadowMap
 
   mount.innerHTML = ''
   mount.appendChild(renderer.domElement)
 
-  // PMREM studio environment for plush sheen & eye speculars
   pmremGenerator = new THREE.PMREMGenerator(renderer)
   envRenderTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04)
   scene.environment = envRenderTarget.texture
+  scene.environmentIntensity = props.envIntensity
 
   // Lights
   hemiLight = new THREE.HemisphereLight('#fffdf8', '#d8c8b6', 0.95)
@@ -303,9 +349,9 @@ function initScene() {
   keyLight.shadow.mapSize.set(2048, 2048)
   keyLight.shadow.camera.near = 0.5
   keyLight.shadow.camera.far = 20
-  keyLight.shadow.camera.left = -3.2
-  keyLight.shadow.camera.right = 3.2
-  keyLight.shadow.camera.top = 3.6
+  keyLight.shadow.camera.left = -3.5
+  keyLight.shadow.camera.right = 3.5
+  keyLight.shadow.camera.top = 4.0
   keyLight.shadow.camera.bottom = -2.2
   keyLight.shadow.bias = -0.0005
   keyLight.shadow.normalBias = 0.02
@@ -318,8 +364,8 @@ function initScene() {
   rimLight = new THREE.DirectionalLight('#ffe9d6', 0.85)
   scene.add(rimLight)
 
-  // Studio floor pedestal + shadow receiver + grid
-  const discGeo = new THREE.CircleGeometry(4.5, 64)
+  // Floor & helpers
+  const discGeo = new THREE.CircleGeometry(4.8, 64)
   const discMat = new THREE.MeshStandardMaterial({
     color: '#ebe2d5',
     roughness: 0.95,
@@ -344,20 +390,24 @@ function initScene() {
   gridHelper.visible = props.showGrid
   scene.add(gridHelper)
 
+  axesHelper = new THREE.AxesHelper(2.0)
+  axesHelper.visible = props.showAxes
+  scene.add(axesHelper)
+
   // Orbit controls
   controls = new OrbitControls(camera, renderer.domElement)
   controls.enableDamping = true
   controls.dampingFactor = 0.06
   controls.target.set(0, 1.0, 0)
-  controls.minDistance = 1.2
-  controls.maxDistance = 14
-  controls.maxPolarAngle = Math.PI / 2 - 0.015
+  controls.minDistance = 0.4
+  controls.maxDistance = 24
+  controls.maxPolarAngle = Math.PI / 2 + 0.25
   controls.autoRotate = props.autoRotate
   controls.autoRotateSpeed = 1.6
   controls.update()
 
-  applyBackgroundPreset(props.backgroundPreset)
-  applyLightingPreset(props.lightingPreset)
+  applyBackground()
+  applyLighting()
 
   resizeObserver = new ResizeObserver(() => handleResize())
   resizeObserver.observe(mount)
@@ -376,75 +426,91 @@ function handleResize() {
   renderer.setSize(width, height)
 }
 
-function applyBackgroundPreset(preset: BackgroundPreset) {
+function applyBackground() {
   if (!scene) return
-  const theme = BG_THEMES[preset]
-  const bgColor = new THREE.Color(theme.bg)
+  const isCustom = props.backgroundPreset === 'custom'
+  const bgColor = isCustom
+    ? new THREE.Color(props.customBgColor)
+    : new THREE.Color(BG_THEMES[props.backgroundPreset].bg)
+
   scene.background = bgColor
-  scene.fog = new THREE.Fog(bgColor, 11, 24)
+  scene.fog = new THREE.Fog(bgColor, 12, 28)
+
+  const luma = 0.2126 * bgColor.r + 0.7152 * bgColor.g + 0.0722 * bgColor.b
+  const floorColor = isCustom
+    ? bgColor.clone().offsetHSL(0, 0, luma > 0.5 ? -0.04 : 0.04)
+    : new THREE.Color(BG_THEMES[props.backgroundPreset].floor)
+  const gridA = isCustom
+    ? bgColor.clone().offsetHSL(0, 0, luma > 0.5 ? -0.18 : 0.18)
+    : new THREE.Color(BG_THEMES[props.backgroundPreset].gridA)
+  const gridB = isCustom
+    ? bgColor.clone().offsetHSL(0, 0, luma > 0.5 ? -0.09 : 0.09)
+    : new THREE.Color(BG_THEMES[props.backgroundPreset].gridB)
+  const shadowOpacity = isCustom
+    ? (luma > 0.5 ? 0.16 : 0.4)
+    : BG_THEMES[props.backgroundPreset].shadowOpacity
 
   if (floorDisc) {
-    const mat = floorDisc.material as THREE.MeshStandardMaterial
-    mat.color.set(theme.floor)
+    (floorDisc.material as THREE.MeshStandardMaterial).color.copy(floorColor)
   }
-
   if (floorShadow) {
-    const mat = floorShadow.material as THREE.ShadowMaterial
-    mat.opacity = theme.shadowOpacity
+    (floorShadow.material as THREE.ShadowMaterial).opacity = shadowOpacity
   }
-
   if (gridHelper) {
     const wasVisible = gridHelper.visible
     scene.remove(gridHelper)
     gridHelper.geometry.dispose()
     const materials = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]
     materials.forEach(m => m.dispose())
-    gridHelper = new THREE.GridHelper(8, 16, theme.gridA, theme.gridB)
+    gridHelper = new THREE.GridHelper(8, 16, gridA, gridB)
     gridHelper.position.y = 0.001
     gridHelper.visible = wasVisible
     scene.add(gridHelper)
   }
 }
 
-function applyLightingPreset(preset: LightingPreset) {
-  const cfg = LIGHT_PRESETS[preset]
+function applyLighting() {
+  const cfg = LIGHT_PRESETS[props.lightingPreset]
   if (hemiLight) {
     hemiLight.color.set(cfg.hemiSky)
     hemiLight.groundColor.set(cfg.hemiGround)
-    hemiLight.intensity = cfg.hemiInt
+    hemiLight.intensity = cfg.hemiInt * props.ambientIntensity
   }
   if (keyLight) {
     keyLight.color.set(cfg.keyColor)
-    keyLight.intensity = cfg.keyInt
+    keyLight.intensity = cfg.keyInt * props.directIntensity
     keyLight.position.set(...cfg.keyPos)
   }
   if (fillLight) {
     fillLight.color.set(cfg.fillColor)
-    fillLight.intensity = cfg.fillInt
+    fillLight.intensity = cfg.fillInt * props.directIntensity
     fillLight.position.set(...cfg.fillPos)
   }
   if (rimLight) {
     rimLight.color.set(cfg.rimColor)
-    rimLight.intensity = cfg.rimInt
+    rimLight.intensity = cfg.rimInt * props.directIntensity
     rimLight.position.set(...cfg.rimPos)
   }
   if (scene) {
-    scene.environmentIntensity = cfg.envInt
+    scene.environmentIntensity = props.envIntensity
   }
 }
 
 function disposeObjectTree(root: THREE.Object3D) {
+  const disposedMaterials = new Set<THREE.Material>()
+  const disposedTextures = new Set<THREE.Texture>()
   root.traverse((obj) => {
     if ((obj as THREE.Mesh).isMesh) {
       const mesh = obj as THREE.Mesh
       mesh.geometry?.dispose()
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
       mats.forEach((mat) => {
-        if (!mat) return
-        // Dispose any texture properties owned by this material
+        if (!mat || disposedMaterials.has(mat)) return
+        disposedMaterials.add(mat)
         for (const value of Object.values(mat)) {
-          if (value && typeof value === 'object' && (value as THREE.Texture).isTexture) {
-            (value as THREE.Texture).dispose()
+          if (value && typeof value === 'object' && (value as THREE.Texture).isTexture && !disposedTextures.has(value as THREE.Texture)) {
+            disposedTextures.add(value as THREE.Texture)
+            ;(value as THREE.Texture).dispose()
           }
         }
         mat.dispose()
@@ -459,23 +525,27 @@ function clearModel() {
     if (modelRoot) mixer.uncacheRoot(modelRoot)
     mixer = null
   }
-  if (blinkMixer) {
-    blinkMixer.stopAllAction()
-    if (modelRoot) blinkMixer.uncacheRoot(modelRoot)
-    blinkMixer = null
+  if (overlayMixer) {
+    overlayMixer.stopAllAction()
+    if (modelRoot) overlayMixer.uncacheRoot(modelRoot)
+    overlayMixer = null
   }
-  blinkOverlayAction = null
+  overlayAction = null
   activeAction = null
   activeClipName = null
-  pendingNextClip = null
   clipMap.clear()
+  morphMeshMap.clear()
 
   if (skeletonHelper && scene) {
     scene.remove(skeletonHelper)
     skeletonHelper.dispose()
     skeletonHelper = null
   }
-
+  if (boxHelper && scene) {
+    scene.remove(boxHelper)
+    boxHelper.dispose()
+    boxHelper = null
+  }
   if (modelRoot && scene) {
     scene.remove(modelRoot)
     disposeObjectTree(modelRoot)
@@ -485,6 +555,7 @@ function clearModel() {
   stats.value = null
   emit('clip-changed', null)
   emit('clips-loaded', [])
+  emit('morph-targets-loaded', [])
 }
 
 function applyWireframe(enabled: boolean) {
@@ -523,7 +594,12 @@ function loadModel(url: string) {
       const loadedScene = gltf.scene
       let meshCount = 0
       let jointCount = 0
+      let vertexCount = 0
       let triangleCount = 0
+      let morphTargetCount = 0
+      const materialSet = new Set<THREE.Material>()
+      const textureSet = new Set<THREE.Texture>()
+      const morphGroups: MorphTargetGroup[] = []
 
       loadedScene.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
@@ -535,10 +611,43 @@ function loadModel(url: string) {
 
           const geom = mesh.geometry
           if (geom) {
+            if (geom.attributes.position) {
+              vertexCount += geom.attributes.position.count
+            }
             if (geom.index) {
               triangleCount += Math.round(geom.index.count / 3)
             } else if (geom.attributes.position) {
               triangleCount += Math.round(geom.attributes.position.count / 3)
+            }
+          }
+
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+          mats.forEach((mat) => {
+            if (!mat) return
+            materialSet.add(mat)
+            for (const value of Object.values(mat)) {
+              if (value && typeof value === 'object' && (value as THREE.Texture).isTexture) {
+                textureSet.add(value as THREE.Texture)
+              }
+            }
+          })
+
+          // Dynamically discover any Morph Targets / Blend Shapes (expressions)
+          if (mesh.morphTargetDictionary && mesh.morphTargetInfluences) {
+            const entries = Object.entries(mesh.morphTargetDictionary)
+              .sort((a, b) => a[1] - b[1])
+            if (entries.length > 0) {
+              morphMeshMap.set(mesh.uuid, mesh)
+              morphTargetCount += entries.length
+              morphGroups.push({
+                meshUuid: mesh.uuid,
+                meshName: mesh.name || `Mesh_${meshCount}`,
+                targets: entries.map(([name, index]) => ({
+                  name,
+                  index,
+                  value: mesh.morphTargetInfluences?.[index] ?? 0
+                }))
+              })
             }
           }
         }
@@ -557,10 +666,8 @@ function loadModel(url: string) {
       const wrapper = new THREE.Group()
       wrapper.add(loadedScene)
 
-      // Scale down/up only if model is way too huge or tiny
-      let scaleFactor = 1
       if (size.y > 0.001 && (size.y > 5 || size.y < 0.4)) {
-        scaleFactor = 2.0 / size.y
+        const scaleFactor = 2.0 / size.y
         loadedScene.scale.setScalar(scaleFactor)
         box.setFromObject(loadedScene)
         box.getSize(size)
@@ -575,73 +682,63 @@ function loadModel(url: string) {
 
       modelHeight = Math.max(size.y, 0.8)
       modelCenterY = modelHeight * 0.5
-      modelDistance = Math.max(modelHeight * 2.15, 2.8)
+      modelDistance = Math.max(Math.max(size.x, size.y, size.z) * 2.15, 2.8)
 
-      // Apply wireframe state if enabled
       applyWireframe(props.wireframe)
 
-      // Setup skeleton helper if bones exist
       if (jointCount > 0) {
         skeletonHelper = new THREE.SkeletonHelper(wrapper)
         skeletonHelper.visible = props.showSkeleton
         scene.add(skeletonHelper)
       }
 
-      // Setup AnimationMixer
+      boxHelper = new THREE.BoxHelper(wrapper, 0xd97b59)
+      boxHelper.visible = props.showBoundingBox
+      scene.add(boxHelper)
+
+      // Setup main AnimationMixer
       mixer = new THREE.AnimationMixer(wrapper)
       mixer.addEventListener('finished', () => {
-        if (pendingNextClip) {
-          const next = pendingNextClip
-          pendingNextClip = null
-          playClip(next.name, { loopMode: next.loopMode, fade: props.crossfade })
-          return
+        if (props.loopMode === 'once') {
+          isPlaying = false
+          emitPlaybackSnapshot()
         }
-        if (props.loopMode === 'once-idle' && activeClipName !== 'Idle' && clipMap.has('Idle')) {
-          playClip('Idle', { loopMode: 'repeat', fade: props.crossfade })
-          return
-        }
-        isPlaying = false
-        emitPlaybackSnapshot()
       })
+
+      // Setup dedicated overlay mixer for one-shot additive/expression clips
+      overlayMixer = new THREE.AnimationMixer(wrapper)
 
       const clipsInfo: ClipInfo[] = gltf.animations.map((clip) => {
         clipMap.set(clip.name, clip)
         return {
           name: clip.name,
-          duration: clip.duration
+          duration: clip.duration,
+          trackCount: clip.tracks.length
         }
       })
-
-      // Setup isolated Blink overlay mixer if Blink clip exists
-      const blinkClip = clipMap.get('Blink')
-      if (blinkClip) {
-        const blinkTracks = blinkClip.tracks.filter(t => t.name.startsWith('Blink.'))
-        if (blinkTracks.length > 0) {
-          const filteredBlink = new THREE.AnimationClip('Blink_Overlay', blinkClip.duration, blinkTracks)
-          blinkMixer = new THREE.AnimationMixer(wrapper)
-          blinkOverlayAction = blinkMixer.clipAction(filteredBlink)
-          blinkOverlayAction.setLoop(THREE.LoopOnce, 1)
-          blinkOverlayAction.clampWhenFinished = false
-        }
-      }
 
       const modelStats: ModelStats = {
         meshes: meshCount,
         joints: jointCount,
         clips: clipsInfo.length,
+        morphTargetCount,
+        materials: materialSet.size,
+        textures: textureSet.size,
+        vertices: vertexCount,
         triangles: triangleCount
       }
       stats.value = modelStats
 
       emit('stats-loaded', modelStats)
       emit('clips-loaded', clipsInfo)
+      emit('morph-targets-loaded', morphGroups)
 
       setCameraPreset('threeQuarter')
 
       // Start with Idle if present, otherwise first clip
       if (clipsInfo.length > 0) {
         const preferred = clipMap.has('Idle') ? 'Idle' : clipsInfo[0]!.name
-        playClip(preferred, { loopMode: 'repeat', fade: 0 })
+        playClip(preferred, { loopMode: props.loopMode, fade: 0 })
       }
 
       loadProgress.value = 100
@@ -667,31 +764,33 @@ function loadModel(url: string) {
   )
 }
 
-function playClip(
-  clipName: string,
-  options?: { loopMode?: LoopMode, fade?: number, nextClip?: { name: string, loopMode: LoopMode } | null }
-) {
+function applyLoopModeToAction(action: THREE.AnimationAction, mode: LoopMode) {
+  if (mode === 'repeat') {
+    action.setLoop(THREE.LoopRepeat, Infinity)
+    action.clampWhenFinished = false
+  } else if (mode === 'pingpong') {
+    action.setLoop(THREE.LoopPingPong, Infinity)
+    action.clampWhenFinished = false
+  } else {
+    action.setLoop(THREE.LoopOnce, 1)
+    action.clampWhenFinished = true
+  }
+}
+
+function playClip(clipName: string, options?: { loopMode?: LoopMode, fade?: number }) {
   if (!mixer) return
   const clip = clipMap.get(clipName)
   if (!clip) return
 
   const mode = options?.loopMode ?? props.loopMode
   const fade = options?.fade ?? props.crossfade
-  pendingNextClip = options?.nextClip ?? null
 
   const nextAction = mixer.clipAction(clip)
   nextAction.reset()
   nextAction.enabled = true
   nextAction.setEffectiveWeight(1)
   nextAction.setEffectiveTimeScale(props.speed)
-
-  if (mode === 'repeat') {
-    nextAction.setLoop(THREE.LoopRepeat, Infinity)
-    nextAction.clampWhenFinished = false
-  } else {
-    nextAction.setLoop(THREE.LoopOnce, 1)
-    nextAction.clampWhenFinished = true
-  }
+  applyLoopModeToAction(nextAction, mode)
 
   if (activeAction && activeAction !== nextAction && fade > 0) {
     nextAction.play()
@@ -706,36 +805,43 @@ function playClip(
   activeAction = nextAction
   activeClipName = clipName
   isPlaying = true
-  mixer.timeScale = 1
 
   emit('clip-changed', clipName)
   emitPlaybackSnapshot()
 }
 
-function playSequence(firstClip: string, thenClip: string, thenLoop: LoopMode = 'repeat') {
-  if (!clipMap.has(firstClip)) return
-  if (!clipMap.has(thenClip)) {
-    playClip(firstClip, { loopMode: 'once' })
-    return
+function triggerOverlayClip(clipName: string) {
+  if (!overlayMixer) return
+  const clip = clipMap.get(clipName)
+  if (!clip) return
+
+  if (overlayAction) {
+    overlayAction.stop()
   }
-  playClip(firstClip, {
-    loopMode: 'once',
-    fade: props.crossfade,
-    nextClip: { name: thenClip, loopMode: thenLoop }
-  })
+
+  overlayAction = overlayMixer.clipAction(clip)
+  overlayAction.reset()
+  overlayAction.enabled = true
+  overlayAction.setEffectiveWeight(1)
+  overlayAction.setEffectiveTimeScale(props.speed)
+  overlayAction.setLoop(THREE.LoopOnce, 1)
+  overlayAction.clampWhenFinished = false
+  overlayAction.play()
 }
 
-function triggerBlink() {
-  if (!blinkOverlayAction) {
-    if (clipMap.has('Blink')) {
-      playClip('Blink', { loopMode: 'once-idle' })
+function setMorphTarget(meshUuid: string, index: number, value: number) {
+  const mesh = morphMeshMap.get(meshUuid)
+  if (!mesh?.morphTargetInfluences) return
+  mesh.morphTargetInfluences[index] = Math.max(0, Math.min(1, value))
+}
+
+function resetMorphTargets() {
+  morphMeshMap.forEach((mesh) => {
+    if (!mesh.morphTargetInfluences) return
+    for (let i = 0; i < mesh.morphTargetInfluences.length; i++) {
+      mesh.morphTargetInfluences[i] = 0
     }
-    return
-  }
-  blinkOverlayAction.reset()
-  blinkOverlayAction.enabled = true
-  blinkOverlayAction.setEffectiveWeight(1)
-  blinkOverlayAction.play()
+  })
 }
 
 function togglePlay(): boolean {
@@ -750,10 +856,9 @@ function togglePlay(): boolean {
 }
 
 function stopAnimation() {
-  pendingNextClip = null
-  if (mixer) {
-    mixer.stopAllAction()
-  }
+  if (mixer) mixer.stopAllAction()
+  if (overlayMixer) overlayMixer.stopAllAction()
+  overlayAction = null
   activeAction = null
   activeClipName = null
   isPlaying = false
@@ -778,7 +883,7 @@ function setCameraPreset(preset: CameraPreset) {
 
   switch (preset) {
     case 'front':
-      camera.position.set(0, y + 0.12, d)
+      camera.position.set(0, y + 0.1, d)
       controls.target.set(0, y, 0)
       break
     case 'threeQuarter':
@@ -786,11 +891,11 @@ function setCameraPreset(preset: CameraPreset) {
       controls.target.set(0, y, 0)
       break
     case 'side':
-      camera.position.set(d, y + 0.12, 0)
+      camera.position.set(d, y + 0.1, 0)
       controls.target.set(0, y, 0)
       break
     case 'back':
-      camera.position.set(0, y + 0.16, -d)
+      camera.position.set(0, y + 0.15, -d)
       controls.target.set(0, y, 0)
       break
     case 'closeup':
@@ -823,7 +928,7 @@ function emitPlaybackSnapshot() {
   const clip = activeAction.getClip()
   emit('playback-update', {
     clipName: activeClipName,
-    currentTime: Math.min(activeAction.time, clip.duration),
+    currentTime: Math.min(Math.max(activeAction.time, 0), clip.duration),
     duration: clip.duration,
     isPlaying
   })
@@ -835,7 +940,6 @@ function animate(now: number) {
   const delta = Math.min((now - lastFrameTime) / 1000, 0.05)
   lastFrameTime = now
 
-  // FPS measurement
   fpsFrameCount++
   if (now - fpsLastUpdate >= 600) {
     fps.value = Math.round((fpsFrameCount * 1000) / (now - fpsLastUpdate))
@@ -847,8 +951,12 @@ function animate(now: number) {
     mixer.update(delta)
   }
 
-  if (blinkMixer) {
-    blinkMixer.update(delta)
+  if (overlayMixer) {
+    overlayMixer.update(delta)
+  }
+
+  if (boxHelper && boxHelper.visible && modelRoot) {
+    boxHelper.update()
   }
 
   if (controls) {
@@ -899,30 +1007,46 @@ watch(() => props.modelUrl, (newUrl) => {
   if (newUrl) loadModel(newUrl)
 })
 
-watch(() => props.backgroundPreset, (preset) => applyBackgroundPreset(preset))
-watch(() => props.lightingPreset, (preset) => applyLightingPreset(preset))
+watch([() => props.backgroundPreset, () => props.customBgColor], () => applyBackground())
+watch([() => props.lightingPreset, () => props.envIntensity, () => props.directIntensity, () => props.ambientIntensity], () => applyLighting())
+watch(() => props.toneMapping, (mode) => {
+  if (renderer) renderer.toneMapping = TONE_MAPPING_MAP[mode]
+})
+watch(() => props.exposure, (val) => {
+  if (renderer) renderer.toneMappingExposure = val
+})
+watch(() => props.fov, (val) => {
+  if (camera) {
+    camera.fov = val
+    camera.updateProjectionMatrix()
+  }
+})
 watch(() => props.showGrid, (val) => {
   if (gridHelper) gridHelper.visible = val
+})
+watch(() => props.showAxes, (val) => {
+  if (axesHelper) axesHelper.visible = val
 })
 watch(() => props.showSkeleton, (val) => {
   if (skeletonHelper) skeletonHelper.visible = val
 })
+watch(() => props.showBoundingBox, (val) => {
+  if (boxHelper) {
+    boxHelper.visible = val
+    if (val) boxHelper.update()
+  }
+})
 watch(() => props.wireframe, (val) => applyWireframe(val))
 watch(() => props.speed, (val) => {
   if (activeAction) activeAction.setEffectiveTimeScale(val)
+  if (overlayAction) overlayAction.setEffectiveTimeScale(val)
 })
 watch(() => props.loopMode, (mode) => {
   if (!activeAction) return
-  if (mode === 'repeat') {
-    activeAction.setLoop(THREE.LoopRepeat, Infinity)
-    activeAction.clampWhenFinished = false
-    if (!isPlaying) {
-      isPlaying = true
-      activeAction.play()
-    }
-  } else {
-    activeAction.setLoop(THREE.LoopOnce, 1)
-    activeAction.clampWhenFinished = true
+  applyLoopModeToAction(activeAction, mode)
+  if ((mode === 'repeat' || mode === 'pingpong') && !isPlaying) {
+    isPlaying = true
+    activeAction.play()
   }
 })
 
@@ -950,6 +1074,7 @@ onBeforeUnmount(() => {
     const mats = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]
     mats.forEach(m => m.dispose())
   }
+  axesHelper?.dispose()
 
   envRenderTarget?.dispose()
   pmremGenerator?.dispose()
@@ -958,8 +1083,9 @@ onBeforeUnmount(() => {
 
 defineExpose({
   playClip,
-  playSequence,
-  triggerBlink,
+  triggerOverlayClip,
+  setMorphTarget,
+  resetMorphTargets,
   togglePlay,
   stopAnimation,
   seek,
@@ -1084,12 +1210,7 @@ defineExpose({
 .hud-top-left {
   top: 14px;
   left: 14px;
-}
-
-.hud-top-right {
-  top: 14px;
-  right: 14px;
-  pointer-events: auto;
+  right: 72px;
 }
 
 .hud-bottom-left {
@@ -1106,7 +1227,7 @@ defineExpose({
   background: rgba(255, 253, 249, 0.86);
   backdrop-filter: blur(10px);
   border: 1px solid rgba(42, 36, 32, 0.08);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
   color: var(--text);
   box-shadow: var(--shadow-sm);
@@ -1128,29 +1249,8 @@ defineExpose({
   background: var(--success);
 }
 
-.hud-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: rgba(255, 253, 249, 0.88);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(42, 36, 32, 0.12);
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: var(--text);
-  cursor: pointer;
-  box-shadow: var(--shadow-sm);
-  transition: background-color 0.15s ease;
-}
-
-.hud-btn:hover {
-  background: #fff;
-}
-
 .hud-hint {
-  font-size: 0.74rem;
+  font-size: 0.73rem;
   color: rgba(42, 36, 32, 0.78);
   background: rgba(255, 253, 249, 0.78);
   backdrop-filter: blur(8px);

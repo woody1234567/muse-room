@@ -8,7 +8,7 @@
           <p class="hero-desc">
             這是一個以 Nuxt 4 與 Three.js 打造的 3D 角色展示與測試空間。你可以直接點擊上方的
             <strong>Muse</strong> 頁籤，或使用下方按鈕進入互動攝影棚，自由旋轉視角並測試
-            <code>Cream_Plush-gyzagu.glb</code> 的所有動作模組。
+            <code>Cream_Plush_v2.glb</code> 的所有動作模組。
           </p>
 
           <div class="hero-actions">
@@ -29,7 +29,7 @@
             </div>
             <div>
               <dt>動作模組</dt>
-              <dd>10 組 Clips</dd>
+              <dd>19 組 Clips</dd>
             </div>
             <div>
               <dt>骨架關節</dt>
@@ -59,7 +59,7 @@
           </div>
 
           <div class="model-meta">
-            <h3>Cream_Plush-gyzagu.glb</h3>
+            <h3>Cream_Plush_v2.glb</h3>
             <p>支援 <code>KHR_materials_sheen</code> 毛絨質感與完整骨架動畫。</p>
             <div class="clip-preview-list">
               <span v-for="clip in featuredClips" :key="clip" class="clip-chip">
