@@ -12,14 +12,14 @@
           </p>
 
           <div class="hero-actions">
-            <NuxtLink to="/muse" class="btn btn-primary">
-              進入 Muse 測試空間
+            <NuxtLink to="/room" class="btn btn-primary">
+              進入 Muse 的房間
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M5 12h14" />
                 <path d="m12 5 7 7-7 7" />
               </svg>
             </NuxtLink>
-            <a href="#features" class="btn btn-secondary">瀏覽功能介紹</a>
+            <NuxtLink to="/muse" class="btn btn-secondary">Muse 檢視台</NuxtLink>
           </div>
 
           <dl class="hero-stats">

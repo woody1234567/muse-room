@@ -15,6 +15,9 @@
             Muse
             <span class="nav-badge">3D</span>
           </NuxtLink>
+          <NuxtLink to="/room" class="nav-tab" active-class="is-active">
+            房間
+          </NuxtLink>
         </nav>
       </div>
     </header>
@@ -34,7 +37,7 @@
 
 <script setup lang="ts">
 const route = useRoute()
-const isMusePage = computed(() => route.path.startsWith('/muse'))
+const isMusePage = computed(() => route.path.startsWith('/muse') || route.path.startsWith('/room'))
 </script>
 
 <style scoped>
