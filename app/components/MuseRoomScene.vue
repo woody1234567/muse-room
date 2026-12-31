@@ -47,9 +47,11 @@
         v-if="!isLoading && !errorMessage && nearbySpot"
         type="button"
         class="interact-pill"
+        :class="{ 'is-occupied': nearbySpot.isOccupied }"
         @click="triggerNearbySpot"
       >
         <span class="interact-key">E</span>
+        <span v-if="nearbySpot.icon" aria-hidden="true">{{ nearbySpot.icon }}</span>
         <span>{{ nearbySpot.label }}</span>
       </button>
     </Transition>
@@ -57,7 +59,7 @@
     <!-- Bottom-Left Hint -->
     <div v-if="!isLoading && !errorMessage" class="hud hud-bottom-left">
       <span class="hud-hint">
-        WASD / 方向鍵移動 · Shift 跑步 · Space 跳躍 · 點擊地板走過去 · 拖曳旋轉視角
+        WASD / 方向鍵移動 · Shift 跑步 · Space 跳躍 · 點擊椅子/床/書架直接互動 · 拖曳旋轉視角
       </span>
     </div>
 
@@ -79,14 +81,27 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
+import {
+  InteractionController,
+  InteractionRegistry,
+  MUSE_POSE_PROFILE,
+  ROOM_INTERACTION_SPECS,
+  type InteractableSummary,
+  type InteractionAnchorSpec,
+  type InteractionAnimationRequest,
+  type InteractionPhase,
+  type RegisteredAnchor
+} from '~/interaction'
 
 export type TimeOfDay = 'morning' | 'day' | 'sunset' | 'night'
 export type CameraMode = 'orbit' | 'follow'
 
 export interface NearbySpot {
-  id: 'bed' | 'desk' | 'window'
+  id: string
   label: string
-  action: 'Sleep' | 'Sit' | 'LookWindow'
+  icon?: string
+  action: string
+  isOccupied?: boolean
 }
 
 interface CollisionBox {
@@ -112,6 +127,8 @@ interface FurniturePlacement {
   emissiveWarm?: boolean
   castShadow?: boolean
   receiveShadow?: boolean
+  /** Optional inline interaction anchors (alternative to ROOM_INTERACTION_SPECS or GLB userData). */
+  interactions?: InteractionAnchorSpec[]
 }
 
 const props = withDefaults(defineProps<{
@@ -134,6 +151,8 @@ const emit = defineEmits<{
   'position-change': [pos: { x: number, z: number }]
   'nearby-change': [spot: NearbySpot | null]
   'clips-ready': [names: string[]]
+  'interactables-change': [items: InteractableSummary[]]
+  'active-interaction-change': [active: InteractableSummary | null]
 }>()
 
 const containerRef = ref<HTMLElement | null>(null)
@@ -584,20 +603,27 @@ let clickRingTimer = 0
 let collisionBoxes: CollisionBox[] = []
 let collisionDebugGroup: THREE.Group | null = null
 
+// Decoupled object interaction system
+const interactionRegistry = new InteractionRegistry()
+let interactionController: InteractionController | null = null
+let activeInteractionSummary: InteractableSummary | null = null
+
 // Muse character state
 let museRoot: THREE.Group | null = null
+let musePosePivot: THREE.Group | null = null
 let mixer: THREE.AnimationMixer | null = null
 let overlayMixer: THREE.AnimationMixer | null = null
 let clipMap = new Map<string, THREE.AnimationClip>()
 let activeAction: THREE.AnimationAction | null = null
 let activeClipName: string | null = null
-let currentMode: 'locomotion' | 'sleep' | 'sit' | 'emote' = 'locomotion'
+let currentMode: 'locomotion' | 'sleep' | 'sit' | 'emote' | 'interact' = 'locomotion'
 let sitTransitionTimer = 0
 let emoteTimer = 0
 let blinkCooldown = 3.2
 let jumpCooldown = 0
 let jumpVelocityY = 0
 let jumpHeightY = 0
+let lastHoverCheck = 0
 
 const musePos = new THREE.Vector3(0.0, 0, 0.55)
 let museYaw = 0.25
@@ -1033,6 +1059,9 @@ function rebuildCollisionDebug() {
       if ((o as THREE.Mesh).isMesh) {
         ;(o as THREE.Mesh).geometry.dispose()
         ;((o as THREE.Mesh).material as THREE.Material).dispose()
+      } else if ((o as THREE.Line).isLine) {
+        ;(o as THREE.Line).geometry.dispose()
+        ;((o as THREE.Line).material as THREE.Material).dispose()
       }
     })
     collisionDebugGroup = null
@@ -1050,7 +1079,76 @@ function rebuildCollisionDebug() {
     mesh.position.set((box.minX + box.maxX) / 2, 0.175, (box.minZ + box.maxZ) / 2)
     collisionDebugGroup.add(mesh)
   }
+
+  // Also visualize registered interaction anchors, approach points, and facing directions
+  const kindColors: Record<string, string> = {
+    sit: '#2196f3',
+    lie: '#9c27b0',
+    look: '#ff9800',
+    emote: '#4caf50'
+  }
+  for (const anchor of interactionRegistry.getAllAnchors()) {
+    const resolved = interactionRegistry.resolveAnchor(anchor)
+    const color = kindColors[anchor.spec.kind] ?? '#00bcd4'
+
+    const marker = new THREE.Mesh(
+      new THREE.RingGeometry(0.11, 0.16, 20),
+      new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+    )
+    marker.rotation.x = -Math.PI / 2
+    marker.position.set(resolved.worldPos.x, Math.max(resolved.worldPos.y, 0.03), resolved.worldPos.z)
+    collisionDebugGroup.add(marker)
+
+    const approachDot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.06, 12, 12),
+      new THREE.MeshBasicMaterial({ color: '#2ecc71' })
+    )
+    approachDot.position.set(resolved.approachPos.x, 0.08, resolved.approachPos.z)
+    collisionDebugGroup.add(approachDot)
+
+    // Facing indicator line
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(resolved.worldPos.x, Math.max(resolved.worldPos.y, 0.04) + 0.02, resolved.worldPos.z),
+      new THREE.Vector3(
+        resolved.worldPos.x + Math.sin(resolved.worldYaw) * 0.36,
+        Math.max(resolved.worldPos.y, 0.04) + 0.02,
+        resolved.worldPos.z + Math.cos(resolved.worldYaw) * 0.36
+      )
+    ])
+    const line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color }))
+    collisionDebugGroup.add(line)
+  }
+
   scene.add(collisionDebugGroup)
+}
+
+function emitInteractablesSnapshot() {
+  const occupiedKey = interactionController?.getOccupiedKey() ?? null
+  const approachingKey = interactionController?.getApproachingKey() ?? null
+  const summaries = interactionRegistry.getSummaries(occupiedKey, approachingKey)
+  emit('interactables-change', summaries)
+  const active = summaries.find(s => s.isOccupied || s.isApproaching) ?? null
+  activeInteractionSummary = active
+  emit('active-interaction-change', active)
+}
+
+function handleControllerAnimation(req: InteractionAnimationRequest) {
+  playAnimation(req.clip, {
+    loop: req.loop ? THREE.LoopRepeat : THREE.LoopOnce,
+    clampWhenFinished: req.clampWhenFinished ?? false,
+    fade: req.fade ?? 0.22
+  })
+}
+
+function handleControllerPhaseChange(phase: InteractionPhase, anchor: RegisteredAnchor | null) {
+  if (phase === 'free') {
+    if (currentMode === 'interact') currentMode = 'locomotion'
+  } else if (phase === 'approaching') {
+    currentMode = 'locomotion'
+  } else if (anchor) {
+    currentMode = 'interact'
+  }
+  emitInteractablesSnapshot()
 }
 
 function playAnimation(name: string, options: { loop?: THREE.AnimationActionLoopStyles, fade?: number, clampWhenFinished?: boolean } = {}) {
@@ -1077,7 +1175,8 @@ function playAnimation(name: string, options: { loop?: THREE.AnimationActionLoop
 }
 
 function triggerBlinkOverlay() {
-  if (!overlayMixer || !clipMap.has('Blink') || currentMode === 'sleep') return
+  const isSleeping = currentMode === 'sleep' || interactionController?.getActiveAnchor()?.spec.kind === 'lie'
+  if (!overlayMixer || !clipMap.has('Blink') || isSleeping) return
   const blinkClip = clipMap.get('Blink')!
   const action = overlayMixer.clipAction(blinkClip)
   action.reset()
@@ -1090,6 +1189,13 @@ function triggerBlinkOverlay() {
 function triggerEmote(name: string) {
   if (!clipMap.has(name)) return
   moveTarget = null
+  if (interactionController?.isBusy()) {
+    if (interactionController.isMounted()) {
+      interactionController.exitInteraction(musePos, museYaw)
+      return
+    }
+    interactionController.cancelApproach()
+  }
   if (name === 'Sleep') {
     currentMode = 'sleep'
     playAnimation('Sleep', { fade: 0.35 })
@@ -1111,6 +1217,10 @@ function triggerEmote(name: string) {
 }
 
 function wakeUpOrStand() {
+  if (interactionController?.isBusy()) {
+    interactionController.exitInteraction(musePos, museYaw)
+    return
+  }
   if (currentMode === 'sit' && clipMap.has('Stand_Up')) {
     currentMode = 'emote'
     playAnimation('Stand_Up', { loop: THREE.LoopOnce, fade: 0.2 })
@@ -1121,8 +1231,23 @@ function wakeUpOrStand() {
   }
 }
 
+function triggerInteractable(key: string) {
+  if (!interactionController) return
+  const anchor = interactionRegistry.getAnchor(key)
+  if (!anchor) return
+  moveTarget = null
+  interactionController.requestInteraction(anchor, musePos, museYaw)
+}
+
 function triggerJump() {
   if (jumpCooldown > 0 || !museRoot) return
+  if (interactionController?.isMounted()) {
+    interactionController.exitInteraction(musePos, museYaw)
+    return
+  }
+  if (interactionController?.getPhase() === 'approaching') {
+    interactionController.cancelApproach()
+  }
   if (currentMode === 'sleep' || currentMode === 'sit') {
     wakeUpOrStand()
     return
@@ -1137,6 +1262,7 @@ function triggerJump() {
 }
 
 function resetMusePosition() {
+  interactionController?.reset()
   musePos.set(0.0, 0, 0.55)
   museYaw = 0.25
   moveTarget = null
@@ -1144,10 +1270,14 @@ function resetMusePosition() {
   jumpHeightY = 0
   jumpVelocityY = 0
   playAnimation('Idle', { fade: 0.2 })
+  if (musePosePivot) {
+    musePosePivot.rotation.set(0, 0, 0)
+  }
   if (museRoot) {
     museRoot.position.copy(musePos)
     museRoot.rotation.y = museYaw
   }
+  emitInteractablesSnapshot()
 }
 
 function resetCamera() {
@@ -1165,45 +1295,44 @@ function setVirtualKey(dir: 'up' | 'down' | 'left' | 'right', pressed: boolean) 
 }
 
 function checkNearbySpot(): NearbySpot | null {
-  // Bed spot (near foot/side of bed)
-  if (musePos.x > 0.1 && musePos.x < 2.6 && musePos.z > -1.0 && musePos.z < 0.35) {
-    return {
-      id: 'bed',
-      label: currentMode === 'sleep' ? '起床' : '在床邊睡一下',
-      action: 'Sleep'
+  // While occupying an anchor, show its exit prompt directly
+  const activeAnchor = interactionController?.getActiveAnchor()
+  const phase = interactionController?.getPhase()
+  if (activeAnchor && (phase === 'occupying' || phase === 'entering')) {
+    if (activeAnchor.spec.kind === 'sit' || activeAnchor.spec.kind === 'lie') {
+      return {
+        id: activeAnchor.key,
+        label: activeAnchor.spec.exitLabel ?? (activeAnchor.spec.kind === 'lie' ? '起床' : '站起來'),
+        icon: activeAnchor.spec.icon,
+        action: activeAnchor.key,
+        isOccupied: true
+      }
     }
+    return null
   }
-  // Desk / chair spot
-  if (musePos.x > -2.1 && musePos.x < -0.95 && musePos.z > -0.9 && musePos.z < 0.65) {
-    return {
-      id: 'desk',
-      label: currentMode === 'sit' ? '站起來' : '坐下休息',
-      action: 'Sit'
-    }
+
+  const nearest = interactionRegistry.findNearestAnchor(musePos)
+  if (!nearest) return null
+  return {
+    id: nearest.key,
+    label: nearest.spec.label,
+    icon: nearest.spec.icon,
+    action: nearest.key,
+    isOccupied: false
   }
-  // Window spot
-  if (musePos.x < -1.2 && musePos.z > -1.35 && musePos.z < 0.95) {
-    return {
-      id: 'window',
-      label: '向窗外揮手',
-      action: 'LookWindow'
-    }
-  }
-  return null
 }
 
 function triggerNearbySpot() {
   const spot = nearbySpot.value
-  if (!spot) return
-  if (spot.action === 'Sleep') {
-    if (currentMode === 'sleep') wakeUpOrStand()
-    else triggerEmote('Sleep')
-  } else if (spot.action === 'Sit') {
-    if (currentMode === 'sit') wakeUpOrStand()
-    else triggerEmote('Sit_Down')
-  } else if (spot.action === 'LookWindow') {
-    museYaw = -Math.PI / 2
-    triggerEmote('Wave')
+  if (!spot || !interactionController) return
+  if (spot.isOccupied) {
+    interactionController.exitInteraction(musePos, museYaw)
+    return
+  }
+  const anchor = interactionRegistry.getAnchor(spot.action)
+  if (anchor) {
+    moveTarget = null
+    interactionController.requestInteraction(anchor, musePos, museYaw)
   }
 }
 
@@ -1297,6 +1426,23 @@ function onPointerDown(e: PointerEvent) {
   pointerDownPos = { x: e.clientX, y: e.clientY }
 }
 
+function onPointerMove(e: PointerEvent) {
+  if (!renderer || !camera || isLoading.value) return
+  const now = performance.now()
+  if (now - lastHoverCheck < 60) return
+  lastHoverCheck = now
+
+  const clickables = interactionRegistry.getClickableObjects()
+  if (clickables.length === 0) return
+
+  const rect = renderer.domElement.getBoundingClientRect()
+  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1
+  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
+  raycaster.setFromCamera(pointer, camera)
+  const hits = raycaster.intersectObjects(clickables, true)
+  renderer.domElement.style.cursor = hits.length > 0 ? 'pointer' : ''
+}
+
 function onPointerUp(e: PointerEvent) {
   if (e.button !== 0 || !renderer || !camera || !floorMesh) return
   const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y)
@@ -1307,16 +1453,36 @@ function onPointerUp(e: PointerEvent) {
   pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
 
   raycaster.setFromCamera(pointer, camera)
+
+  // First check if user clicked directly on a registered interactable object
+  const clickables = interactionRegistry.getClickableObjects()
+  if (clickables.length > 0 && interactionController) {
+    const objHits = raycaster.intersectObjects(clickables, true)
+    if (objHits.length > 0 && objHits[0]) {
+      const anchor = interactionRegistry.findAnchorForHit(objHits[0].object, objHits[0].point)
+      if (anchor) {
+        moveTarget = null
+        interactionController.requestInteraction(anchor, musePos, museYaw)
+        return
+      }
+    }
+  }
+
   const hits = raycaster.intersectObject(floorMesh, false)
   if (hits.length > 0 && hits[0]) {
     const p = hits[0].point
     const safe = resolveCollisions(p.x, p.z)
     moveTarget = new THREE.Vector3(safe.x, 0, safe.z)
 
-    if (currentMode === 'sleep' || currentMode === 'sit') {
-      wakeUpOrStand()
-    } else if (currentMode === 'emote') {
-      currentMode = 'locomotion'
+    if (interactionController?.isMounted()) {
+      interactionController.exitInteraction(musePos, museYaw)
+    } else {
+      interactionController?.cancelApproach()
+      if (currentMode === 'sleep' || currentMode === 'sit') {
+        wakeUpOrStand()
+      } else if (currentMode === 'emote') {
+        currentMode = 'locomotion'
+      }
     }
 
     if (clickRingMesh) {
@@ -1357,6 +1523,7 @@ function initScene() {
   mount.appendChild(renderer.domElement)
 
   renderer.domElement.addEventListener('pointerdown', onPointerDown)
+  renderer.domElement.addEventListener('pointermove', onPointerMove)
   renderer.domElement.addEventListener('pointerup', onPointerUp)
 
   pmremGenerator = new THREE.PMREMGenerator(renderer)
@@ -1423,6 +1590,8 @@ async function loadRoomAndMuse() {
   errorMessage.value = null
   collisionBoxes = []
   lampShadeMats = []
+  interactionRegistry.clear()
+  interactionController?.reset()
 
   const loader = new GLTFLoader()
   const totalSteps = ROOM_FURNITURE.length + 1
@@ -1483,6 +1652,13 @@ async function loadRoomAndMuse() {
 
         scene.add(wrapper)
 
+        // Register interaction anchors from inline spec, room preset, or embedded GLB userData
+        const specs = item.interactions ?? ROOM_INTERACTION_SPECS[item.id]
+        if (specs && specs.length > 0) {
+          interactionRegistry.register(wrapper, specs, item.id)
+        }
+        interactionRegistry.registerFromUserData(obj)
+
         if (item.collide) {
           const box = new THREE.Box3().setFromObject(wrapper)
           const pad = item.collidePadding ?? 0
@@ -1525,24 +1701,39 @@ async function loadRoomAndMuse() {
 
     const wrapper = new THREE.Group()
     wrapper.name = 'muse-character'
+
+    // Separate pose pivot lets lying/tilting rotate cleanly without fighting AnimationMixer tracks
+    const posePivot = new THREE.Group()
+    posePivot.name = 'muse-pose-pivot'
     museScene.scale.setScalar(MUSE_SCALE)
     museScene.position.set(-rawCenter.x * MUSE_SCALE, -rawBox.min.y * MUSE_SCALE, -rawCenter.z * MUSE_SCALE)
-    wrapper.add(museScene)
+    posePivot.add(museScene)
+    wrapper.add(posePivot)
 
     wrapper.position.copy(musePos)
     wrapper.rotation.y = museYaw
     scene.add(wrapper)
     museRoot = wrapper
+    musePosePivot = posePivot
 
-    // Setup animation mixers
-    mixer = new THREE.AnimationMixer(wrapper)
-    overlayMixer = new THREE.AnimationMixer(wrapper)
+    // Setup animation mixers on museScene so root/posePivot remain free for interaction controller
+    mixer = new THREE.AnimationMixer(museScene)
+    overlayMixer = new THREE.AnimationMixer(museScene)
     clipMap.clear()
     for (const clip of museGltf.animations) {
       clipMap.set(clip.name, clip)
     }
 
+    // Initialize decoupled interaction controller
+    interactionController = new InteractionController(interactionRegistry, MUSE_POSE_PROFILE, {
+      resolveSafeFloor: resolveCollisions,
+      playAnimation: handleControllerAnimation,
+      onPhaseChange: handleControllerPhaseChange,
+      getClipDuration: name => clipMap.get(name)?.duration
+    })
+
     emit('clips-ready', Array.from(clipMap.keys()))
+    emitInteractablesSnapshot()
     playAnimation('Idle', { fade: 0.0 })
 
     bumpProgress('完成！')
@@ -1596,77 +1787,106 @@ function updateCharacter(dt: number) {
   if (keys.left) inputX -= 1
   if (keys.right) inputX += 1
 
-  let isMoving = false
-  let running = keys.shift
-
   if (inputX !== 0 || inputZ !== 0) {
-    if (currentMode === 'sleep' || currentMode === 'sit') {
+    if (interactionController?.isMounted()) {
+      interactionController.exitInteraction(musePos, museYaw)
+    } else if (interactionController?.getPhase() === 'approaching') {
+      interactionController.cancelApproach()
+    } else if (currentMode === 'sleep' || currentMode === 'sit') {
       wakeUpOrStand()
     } else if (currentMode === 'emote' && jumpHeightY <= 0.001) {
       currentMode = 'locomotion'
     }
+  }
 
-    camera.getWorldDirection(cameraForward)
-    cameraForward.y = 0
-    if (cameraForward.lengthSq() < 0.0001) cameraForward.set(0, 0, -1)
-    cameraForward.normalize()
-    cameraRight.crossVectors(cameraForward, THREE.Object3D.DEFAULT_UP).normalize()
+  // Advance decoupled interaction controller
+  const stepOut = interactionController?.update(dt, musePos, museYaw)
+  if (stepOut?.controlsTransform) {
+    musePos.copy(stepOut.pos)
+    museYaw = stepOut.yaw
+    museRoot.position.copy(musePos)
+    museRoot.rotation.y = museYaw
+    if (musePosePivot) {
+      musePosePivot.rotation.set(stepOut.posePitch, 0, stepOut.poseRoll)
+    }
+  } else {
+    let isMoving = false
+    let running = keys.shift
 
-    moveDir.set(0, 0, 0)
-    moveDir.addScaledVector(cameraForward, inputZ)
-    moveDir.addScaledVector(cameraRight, inputX)
-    moveDir.normalize()
+    const activeWalkTarget = stepOut?.phase === 'approaching' && stepOut.approachTarget
+      ? stepOut.approachTarget
+      : moveTarget
 
-    const speed = props.moveSpeed * (running ? 1.65 : 1.0)
-    const next = resolveCollisions(musePos.x + moveDir.x * speed * dt, musePos.z + moveDir.z * speed * dt)
-    musePos.x = next.x
-    musePos.z = next.z
+    if (inputX !== 0 || inputZ !== 0) {
+      camera.getWorldDirection(cameraForward)
+      cameraForward.y = 0
+      if (cameraForward.lengthSq() < 0.0001) cameraForward.set(0, 0, -1)
+      cameraForward.normalize()
+      cameraRight.crossVectors(cameraForward, THREE.Object3D.DEFAULT_UP).normalize()
 
-    const targetYaw = Math.atan2(moveDir.x, moveDir.z)
-    museYaw = lerpAngle(museYaw, targetYaw, Math.min(1, dt * 11))
-    isMoving = true
-  } else if (moveTarget) {
-    const dx = moveTarget.x - musePos.x
-    const dz = moveTarget.z - musePos.z
-    const dist = Math.hypot(dx, dz)
-    if (dist < 0.08) {
-      moveTarget = null
-    } else {
-      running = dist > 2.2
-      const speed = props.moveSpeed * (running ? 1.38 : 1.0)
-      const nx = dx / dist
-      const nz = dz / dist
-      const step = Math.min(speed * dt, dist)
-      const next = resolveCollisions(musePos.x + nx * step, musePos.z + nz * step)
-      // Stop if blocked by obstacle
-      if (Math.hypot(next.x - musePos.x, next.z - musePos.z) < step * 0.15) {
-        moveTarget = null
+      moveDir.set(0, 0, 0)
+      moveDir.addScaledVector(cameraForward, inputZ)
+      moveDir.addScaledVector(cameraRight, inputX)
+      moveDir.normalize()
+
+      const speed = props.moveSpeed * (running ? 1.65 : 1.0)
+      const next = resolveCollisions(musePos.x + moveDir.x * speed * dt, musePos.z + moveDir.z * speed * dt)
+      musePos.x = next.x
+      musePos.z = next.z
+
+      const targetYaw = Math.atan2(moveDir.x, moveDir.z)
+      museYaw = lerpAngle(museYaw, targetYaw, Math.min(1, dt * 11))
+      isMoving = true
+    } else if (activeWalkTarget) {
+      const dx = activeWalkTarget.x - musePos.x
+      const dz = activeWalkTarget.z - musePos.z
+      const dist = Math.hypot(dx, dz)
+      if (dist < 0.08) {
+        if (activeWalkTarget === moveTarget) moveTarget = null
       } else {
-        musePos.x = next.x
-        musePos.z = next.z
-        const targetYaw = Math.atan2(nx, nz)
-        museYaw = lerpAngle(museYaw, targetYaw, Math.min(1, dt * 11))
-        isMoving = true
+        running = dist > 2.2
+        const speed = props.moveSpeed * (running ? 1.38 : 1.0)
+        const nx = dx / dist
+        const nz = dz / dist
+        const step = Math.min(speed * dt, dist)
+        const next = resolveCollisions(musePos.x + nx * step, musePos.z + nz * step)
+        // Stop if blocked by obstacle
+        if (Math.hypot(next.x - musePos.x, next.z - musePos.z) < step * 0.15) {
+          if (activeWalkTarget === moveTarget) {
+            moveTarget = null
+          } else {
+            interactionController?.cancelApproach()
+          }
+        } else {
+          musePos.x = next.x
+          musePos.z = next.z
+          const targetYaw = Math.atan2(nx, nz)
+          museYaw = lerpAngle(museYaw, targetYaw, Math.min(1, dt * 11))
+          isMoving = true
+        }
       }
     }
-  }
 
-  // Update locomotion animation
-  if (currentMode === 'locomotion' && jumpHeightY <= 0.001) {
-    if (isMoving) {
-      if (running && clipMap.has('Run')) {
-        playAnimation('Run', { fade: 0.16 })
-      } else if (clipMap.has('Walk')) {
-        playAnimation('Walk', { fade: 0.16 })
+    // Update locomotion animation
+    if (currentMode === 'locomotion' && jumpHeightY <= 0.001) {
+      if (isMoving) {
+        if (running && clipMap.has('Run')) {
+          playAnimation('Run', { fade: 0.16 })
+        } else if (clipMap.has('Walk')) {
+          playAnimation('Walk', { fade: 0.16 })
+        }
+      } else if (clipMap.has('Idle')) {
+        playAnimation('Idle', { fade: 0.22 })
       }
-    } else if (clipMap.has('Idle')) {
-      playAnimation('Idle', { fade: 0.22 })
+    }
+
+    // Apply transform
+    museRoot.position.set(musePos.x, jumpHeightY, musePos.z)
+    museRoot.rotation.y = museYaw
+    if (musePosePivot) {
+      musePosePivot.rotation.set(stepOut?.posePitch ?? 0, 0, stepOut?.poseRoll ?? 0)
     }
   }
-
-  // Apply transform
-  museRoot.position.set(musePos.x, jumpHeightY, musePos.z)
-  museRoot.rotation.y = museYaw
 
   // Subtle random blinking overlay
   blinkCooldown -= dt
@@ -1779,6 +1999,7 @@ onBeforeUnmount(() => {
 
   if (renderer?.domElement) {
     renderer.domElement.removeEventListener('pointerdown', onPointerDown)
+    renderer.domElement.removeEventListener('pointermove', onPointerMove)
     renderer.domElement.removeEventListener('pointerup', onPointerUp)
   }
 
@@ -1806,7 +2027,13 @@ defineExpose({
   triggerJump,
   resetMusePosition,
   resetCamera,
-  triggerNearbySpot
+  triggerNearbySpot,
+  triggerInteractable,
+  getInteractables: () => interactionRegistry.getSummaries(
+    interactionController?.getOccupiedKey() ?? null,
+    interactionController?.getApproachingKey() ?? null
+  ),
+  getActiveInteraction: () => activeInteractionSummary
 })
 </script>
 
@@ -2014,6 +2241,15 @@ defineExpose({
 .interact-pill:hover {
   transform: translateX(-50%) translateY(-2px);
   background: #fff;
+}
+
+.interact-pill.is-occupied {
+  border-color: rgba(108, 123, 201, 0.55);
+  background: rgba(244, 246, 255, 0.96);
+}
+
+.interact-pill.is-occupied .interact-key {
+  background: #6c7bc9;
 }
 
 .interact-key {

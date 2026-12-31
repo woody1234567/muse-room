@@ -14,6 +14,8 @@
           @position-change="onPositionChange"
           @nearby-change="onNearbyChange"
           @clips-ready="onClipsReady"
+          @interactables-change="onInteractablesChange"
+          @active-interaction-change="onActiveInteractionChange"
         />
         <template #fallback>
           <div class="room-fallback">
@@ -79,6 +81,37 @@
           </div>
         </div>
 
+        <!-- Dynamic Object Interactions -->
+        <div v-if="interactables.length > 0" class="section-card">
+          <div class="section-title-row">
+            <span class="section-title">房間物件互動</span>
+            <span v-if="activeInteraction" class="state-chip">
+              {{ activeInteraction.isApproaching ? '前往中' : '互動中' }}
+            </span>
+          </div>
+          <div class="interactable-grid">
+            <button
+              v-for="item in interactables"
+              :key="item.key"
+              type="button"
+              class="interactable-btn"
+              :class="{ 'is-active': item.isOccupied, 'is-approaching': item.isApproaching }"
+              @click="roomRef?.triggerInteractable(item.key)"
+            >
+              <span class="interactable-icon" aria-hidden="true">{{ item.icon }}</span>
+              <span class="interactable-label">{{ item.isOccupied ? item.exitLabel : item.label }}</span>
+            </button>
+          </div>
+          <button
+            v-if="activeInteraction"
+            type="button"
+            class="stand-btn"
+            @click="roomRef?.wakeUpOrStand()"
+          >
+            {{ activeInteraction.isApproaching ? '取消前往' : activeInteraction.exitLabel }}
+          </button>
+        </div>
+
         <!-- Emotes & Actions -->
         <div class="section-card">
           <div class="section-title-row">
@@ -99,7 +132,7 @@
             </button>
           </div>
           <button
-            v-if="currentState === 'Sleep' || currentState === 'Sit_Idle' || currentState === 'Sit_Down'"
+            v-if="!activeInteraction && (currentState === 'Sleep' || currentState === 'Sit_Idle' || currentState === 'Sit_Down')"
             type="button"
             class="stand-btn"
             @click="roomRef?.wakeUpOrStand()"
@@ -160,7 +193,7 @@
             <span class="slider-val tabular">{{ moveSpeed.toFixed(1) }}</span>
           </div>
           <label class="toggle-row">
-            <span>顯示家具碰撞範圍</span>
+            <span>顯示碰撞與互動錨點</span>
             <input v-model="showCollisionDebug" type="checkbox">
           </label>
         </div>
@@ -180,6 +213,7 @@
 
 <script setup lang="ts">
 import type { CameraMode, NearbySpot, TimeOfDay } from '~/components/MuseRoomScene.vue'
+import type { InteractableSummary } from '~/interaction'
 
 const roomRef = ref<{
   triggerEmote: (name: string) => void
@@ -188,6 +222,7 @@ const roomRef = ref<{
   resetMusePosition: () => void
   resetCamera: () => void
   triggerNearbySpot: () => void
+  triggerInteractable: (key: string) => void
 } | null>(null)
 
 const panelOpen = ref(true)
@@ -201,6 +236,8 @@ const currentState = ref('Idle')
 const musePos = ref({ x: 0, z: 0.55 })
 const nearbySpot = ref<NearbySpot | null>(null)
 const availableClips = ref<string[]>([])
+const interactables = ref<InteractableSummary[]>([])
+const activeInteraction = ref<InteractableSummary | null>(null)
 
 const STATE_LABELS: Record<string, string> = {
   Idle: '發呆中',
@@ -257,6 +294,14 @@ function onNearbyChange(spot: NearbySpot | null) {
 
 function onClipsReady(names: string[]) {
   availableClips.value = names
+}
+
+function onInteractablesChange(items: InteractableSummary[]) {
+  interactables.value = items
+}
+
+function onActiveInteractionChange(active: InteractableSummary | null) {
+  activeInteraction.value = active
 }
 
 function triggerEmote(clip: string) {
@@ -440,6 +485,57 @@ useHead({
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+
+.interactable-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.interactable-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.interactable-btn:hover {
+  border-color: var(--accent);
+  background: #fff;
+}
+
+.interactable-btn.is-active {
+  border-color: #6c7bc9;
+  background: #eef0fb;
+  color: #46539e;
+}
+
+.interactable-btn.is-approaching {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.interactable-icon {
+  font-size: 0.95rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.interactable-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .emote-btn {
